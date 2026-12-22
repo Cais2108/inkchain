@@ -6,6 +6,7 @@ import { socket } from "./socket";
 import type { Booklet, GameSettings, Room, Stroke } from "./types";
 
 type Ack<T = object> = ({ ok: true } & T) | { ok: false; error: string };
+type RoomAck = { room: Room; playerName: string; reconnectToken?: string };
 
 export default function App() {
   const params = new URLSearchParams(window.location.search);
@@ -29,10 +30,30 @@ export default function App() {
     localStorage.setItem("inkchain:theme", theme);
   }, [theme]);
 
+  const saveIdentity = (returnedName: string, roomCode?: string, reconnectToken?: string) => {
+    localStorage.setItem("inkchain:name", returnedName);
+    localStorage.setItem("inkchain:active-name", returnedName);
+    if (roomCode) localStorage.setItem("inkchain:room-code", roomCode);
+    if (reconnectToken) localStorage.setItem("inkchain:reconnect-token", reconnectToken);
+    setPlayerName(returnedName);
+  };
+
+  const clearSavedRoom = () => {
+    localStorage.removeItem("inkchain:room-code");
+    localStorage.removeItem("inkchain:active-name");
+    localStorage.removeItem("inkchain:reconnect-token");
+    setRoom(null);
+    setPlayerName("");
+    setCode("");
+    setRecoveryMessage("");
+    setReconnecting(false);
+  };
+
   const syncSavedRoom = () => {
     if (reconnectingRef.current) return;
     const savedRoomCode = params.get("room")?.toUpperCase() ?? localStorage.getItem("inkchain:room-code") ?? "";
     const savedName = localStorage.getItem("inkchain:active-name") ?? localStorage.getItem("inkchain:name") ?? "";
+    const savedToken = localStorage.getItem("inkchain:reconnect-token") ?? undefined;
     if (!savedRoomCode || !savedName) return;
     if (!socket.connected) {
       setReconnecting(true);
@@ -40,9 +61,9 @@ export default function App() {
       return;
     }
     reconnectingRef.current = true;
-    socket.emit("room:sync", {}, (sync: Ack<{ room: Room; playerName: string }>) => {
+    socket.emit("room:sync", {}, (sync: Ack<RoomAck>) => {
       if (sync.ok) {
-        saveIdentity(sync.playerName, sync.room.code);
+        saveIdentity(sync.playerName, sync.room.code, sync.reconnectToken);
         setCode(sync.room.code);
         setRoom(sync.room);
         setRecoveryMessage("");
@@ -50,9 +71,9 @@ export default function App() {
         reconnectingRef.current = false;
         return;
       }
-      socket.emit("room:join", { code: savedRoomCode, name: savedName }, (join: Ack<{ room: Room; playerName: string }>) => {
+      socket.emit("room:join", { code: savedRoomCode, name: savedName, reconnectToken: savedToken }, (join: Ack<RoomAck>) => {
         if (join.ok) {
-          saveIdentity(join.playerName, join.room.code);
+          saveIdentity(join.playerName, join.room.code, join.reconnectToken);
           setCode(join.room.code);
           setRoom(join.room);
           setRecoveryMessage("");
@@ -124,23 +145,6 @@ export default function App() {
   const hasControl = Boolean(currentPlayer?.isHost || (!hostConnected && currentPlayer?.isCoHost));
   const activeCount = room ? room.players.filter((p) => p.connected && (room.settings.hostPlaying || !p.isHost)).length : 0;
 
-  const saveIdentity = (returnedName: string, roomCode?: string) => {
-    localStorage.setItem("inkchain:name", returnedName);
-    localStorage.setItem("inkchain:active-name", returnedName);
-    if (roomCode) localStorage.setItem("inkchain:room-code", roomCode);
-    setPlayerName(returnedName);
-  };
-
-  const clearSavedRoom = () => {
-    localStorage.removeItem("inkchain:room-code");
-    localStorage.removeItem("inkchain:active-name");
-    setRoom(null);
-    setPlayerName("");
-    setCode("");
-    setRecoveryMessage("");
-    setReconnecting(false);
-  };
-
   const emit = <T extends object = object>(event: string, payload: object, onSuccess?: (response: Ack<T>) => void) => {
     setError("");
     socket.emit(event, payload, (response: Ack<T>) => {
@@ -151,11 +155,11 @@ export default function App() {
 
   let screen;
 
-  if (!room && recoveryMessage) screen = <RecoveryScreen message={recoveryMessage} clear={clearSavedRoom} create={() => emit<{ room: Room; playerName: string }>("room:create", { name: name || playerName || "Host" }, (r) => { if (r.ok) { saveIdentity(r.playerName, r.room.code); setCode(r.room.code); setRoom(r.room); setRecoveryMessage(""); } })}/>;
+  if (!room && recoveryMessage) screen = <RecoveryScreen message={recoveryMessage} clear={clearSavedRoom} create={() => emit<RoomAck>("room:create", { name: name || playerName || "Host" }, (r) => { if (r.ok) { saveIdentity(r.playerName, r.room.code, r.reconnectToken); setCode(r.room.code); setRoom(r.room); setRecoveryMessage(""); } })}/>;
 
   else if (!room) screen = <Landing name={name} setName={setName} code={code} setCode={setCode} error={error}
-    create={() => emit<{ room: Room; playerName: string }>("room:create", { name }, (r) => { if (r.ok) { saveIdentity(r.playerName, r.room.code); setCode(r.room.code); setRoom(r.room); setRecoveryMessage(""); } })}
-    join={() => emit<{ room: Room; playerName: string }>("room:join", { code, name }, (r) => { if (r.ok) { saveIdentity(r.playerName, r.room.code); setCode(r.room.code); setRoom(r.room); setRecoveryMessage(""); } })} />;
+    create={() => emit<RoomAck>("room:create", { name }, (r) => { if (r.ok) { saveIdentity(r.playerName, r.room.code, r.reconnectToken); setCode(r.room.code); setRoom(r.room); setRecoveryMessage(""); } })}
+    join={() => emit<RoomAck>("room:join", { code, name, reconnectToken: localStorage.getItem("inkchain:reconnect-token") ?? undefined }, (r) => { if (r.ok) { saveIdentity(r.playerName, r.room.code, r.reconnectToken); setCode(r.room.code); setRoom(r.room); setRecoveryMessage(""); } })} />;
 
   else if (room.phase === "lobby") screen = <Lobby room={room} hasControl={hasControl} activeCount={activeCount} playerName={playerName} error={error}
     update={(patch) => emit("room:update-settings", { settings: patch })}
@@ -187,7 +191,23 @@ export default function App() {
   </>;
 }
 
-function Landing({ name, setName, code, setCode, create, join, error }: any) {
+function Landing({
+  name,
+  setName,
+  code,
+  setCode,
+  create,
+  join,
+  error
+}: {
+  name: string;
+  setName: (v: string) => void;
+  code: string;
+  setCode: (v: string) => void;
+  create: () => void;
+  join: () => void;
+  error: string;
+}) {
   return <main className="shell center"><section className="card hero">
     <div className="logo">IC</div><p className="eyebrow">DRAW - GUESS - REPEAT</p><h1>InkChain</h1><p className="subtle">A private party game for 4-16 players.</p>
     <label>Display name<input value={name} maxLength={24} placeholder="Your name" onChange={(e) => setName(e.target.value)} /></label>
@@ -255,8 +275,11 @@ function Play({ room, playerName, now, hasControl, submit, draft, nudgeTimer, fo
   const [nudgeEffect, setNudgeEffect] = useState("");
   const [nudgeCooling, setNudgeCooling] = useState(false);
   const autoSubmitted = useRef<string | null>(null);
+  const hydratedKeyRef = useRef<string | null>(null);
+  const draftTimerRef = useRef<number | null>(null);
   const taskKey = `${room.round?.turnIndex}-${room.task.bookletId}`;
   const draftKey = `inkchain:draft:${room.code}:${playerName}:${taskKey}`;
+
   useEffect(() => {
     autoSubmitted.current = null;
     try {
@@ -267,7 +290,9 @@ function Play({ room, playerName, now, hasControl, submit, draft, nudgeTimer, fo
       setStrokes(room.task.kind === "drawing" ? (room.task.draftStrokes ?? []) : []);
       setGuess(room.task.kind === "guess" ? (room.task.draftText ?? "") : "");
     }
+    hydratedKeyRef.current = draftKey;
   }, [draftKey, room.task.kind, room.task.draftText, room.task.draftStrokes]);
+
   const seconds = room.round?.turnEndsAt ? Math.max(0, Math.ceil((room.round.turnEndsAt - now) / 1000)) : null;
   const turnLimit = room.round?.turnType === "guess"
     ? (room.settings.guessTimerSeconds ?? room.settings.timerSeconds)
@@ -275,12 +300,14 @@ function Play({ room, playerName, now, hasControl, submit, draft, nudgeTimer, fo
   const pendingNames = room.round?.participantNames.filter((name) => !(room.round?.submittedNames ?? []).includes(name)) ?? [];
   const submittedCount = room.round?.submittedNames.length ?? 0;
   const canNudgeTimer = Boolean(room.settings.timerEnabled && room.round?.turnType === "drawing" && seconds !== null && submittedCount >= Math.ceil((room.round?.participantNames.length ?? 0) / 2));
+
   const pressNudge = () => {
     if (!canNudgeTimer || nudgeCooling) return;
     setNudgeCooling(true);
     nudgeTimer();
     window.setTimeout(() => setNudgeCooling(false), 2000);
   };
+
   useEffect(() => {
     const onNudged = (payload: { amount?: number; from?: string; turnIndex?: number }) => {
       if (payload.turnIndex !== room.round?.turnIndex || room.task.kind !== "drawing") return;
@@ -290,31 +317,40 @@ function Play({ room, playerName, now, hasControl, submit, draft, nudgeTimer, fo
     socket.on("timer:nudged", onNudged);
     return () => { socket.off("timer:nudged", onNudged); };
   }, [room.round?.turnIndex, room.task.kind]);
+
   useEffect(() => {
-    if (room.task.kind === "drawing") {
-      localStorage.setItem(draftKey, JSON.stringify({ strokes }));
-      draft({ strokes });
-    }
-  }, [room.task.kind, strokes, draftKey]);
-  useEffect(() => {
-    if (room.task.kind === "guess") {
-      localStorage.setItem(draftKey, JSON.stringify({ text: guess }));
-      draft({ text: guess });
-    }
-  }, [room.task.kind, guess, draftKey]);
+    if (hydratedKeyRef.current !== draftKey) return;
+    if (room.task.kind !== "drawing" && room.task.kind !== "guess") return;
+    if (draftTimerRef.current) window.clearTimeout(draftTimerRef.current);
+    draftTimerRef.current = window.setTimeout(() => {
+      if (room.task.kind === "drawing") {
+        localStorage.setItem(draftKey, JSON.stringify({ strokes }));
+        draft({ strokes });
+      } else if (room.task.kind === "guess") {
+        localStorage.setItem(draftKey, JSON.stringify({ text: guess }));
+        draft({ text: guess });
+      }
+    }, 500);
+    return () => {
+      if (draftTimerRef.current) window.clearTimeout(draftTimerRef.current);
+    };
+  }, [room.task.kind, strokes, guess, draftKey]);
+
   useEffect(() => {
     if (!room.round?.turnEndsAt || now < room.round.turnEndsAt || autoSubmitted.current === taskKey) return;
+    if (draftTimerRef.current) window.clearTimeout(draftTimerRef.current);
     if (room.task.kind === "drawing") { autoSubmitted.current = taskKey; localStorage.removeItem(draftKey); submit({ strokes }); }
     if (room.task.kind === "guess") { autoSubmitted.current = taskKey; localStorage.removeItem(draftKey); submit({ text: guess }); }
   }, [now, room.round?.turnEndsAt, room.task.kind, taskKey, strokes, guess, submit]);
+
   const progress = `${(room.round?.turnIndex ?? 0) + 1} / ${room.round?.totalTurns ?? 0}`;
 
   if (room.task.kind === "spectating") return <StatusCard title="Round in progress" detail="You are hosting without playing. Stop mirroring until review." room={room} timer={seconds} hasControl={hasControl} forceAdvance={forceAdvance}/>;
   if (room.task.kind === "waiting") return <main className="shell center"><section className="card waiting task-card"><div className="paper-flight">-&gt;</div><p className="eyebrow">ROOM {room.code} - TURN {progress}</p><h1>Card passed</h1><p className="subtle">{pendingNames.length ? `Waiting on ${formatNames(pendingNames)}.` : "Everyone is ready."}</p>{seconds !== null && <Timer seconds={seconds} total={turnLimit}/>} {room.round?.turnType === "drawing" && seconds !== null && <button className="full nudge-button" disabled={!canNudgeTimer || nudgeCooling || !pendingNames.length} onClick={pressNudge}>{nudgeCooling ? "Cooling down" : canNudgeTimer ? "Take 1 second off" : "Available at 50% waiting"}</button>} {hasControl && <button className="full" onClick={forceAdvance}>Advance turn</button>}</section></main>;
 
-  if (room.task.kind === "drawing") return <main className="shell play-shell"><header className="play-header"><div><span className="room-pill">ROOM {room.code}</span><strong>Draw - {progress}</strong></div>{seconds !== null && <Timer seconds={seconds} total={turnLimit}/>}</header><section className="instruction-card"><p>{room.task.instructionAuthorName ? `Previous by ${room.task.instructionAuthorName}` : "Draw this"}</p><div className="plain-prompt">{room.task.instructionText || "Blank prompt"}</div></section><div className="canvas-stage">{nudgeEffect && <div className="nudge-effect">{nudgeEffect}</div>}<DrawingCanvas strokes={strokes} onChange={setStrokes} multicolor={room.settings.multicolor}/></div><button className="primary submit-bar" onClick={() => { localStorage.removeItem(draftKey); submit({ strokes }); }}>Pass card</button></main>;
+  if (room.task.kind === "drawing") return <main className="shell play-shell"><header className="play-header"><div><span className="room-pill">ROOM {room.code}</span><strong>Draw - {progress}</strong></div>{seconds !== null && <Timer seconds={seconds} total={turnLimit}/>}</header><section className="instruction-card"><p>{room.task.instructionAuthorName ? `Previous by ${room.task.instructionAuthorName}` : "Draw this"}</p><div className="plain-prompt">{room.task.instructionText || "Blank prompt"}</div></section><div className="canvas-stage">{nudgeEffect && <div className="nudge-effect">{nudgeEffect}</div>}<DrawingCanvas strokes={strokes} onChange={setStrokes} multicolor={room.settings.multicolor}/></div><button className="primary submit-bar" onClick={() => { if (draftTimerRef.current) window.clearTimeout(draftTimerRef.current); localStorage.removeItem(draftKey); submit({ strokes }); }}>Pass card</button></main>;
 
-  return <main className="shell play-shell"><header className="play-header"><div><span className="room-pill">ROOM {room.code}</span><strong>Guess - {progress}</strong></div>{seconds !== null && <Timer seconds={seconds} total={turnLimit}/>}</header><section className="card guess-card"><p className="eyebrow">{room.task.previousAuthorName ? `DRAWN BY ${room.task.previousAuthorName.toUpperCase()}` : "WHAT IS THIS?"}</p><DrawingCanvas strokes={room.task.previousDrawing ?? []} readOnly/><textarea value={guess} maxLength={200} placeholder="Type your guess..." onChange={(e) => setGuess(e.target.value)}/><button className="primary full" onClick={() => { localStorage.removeItem(draftKey); submit({ text: guess }); }}>Pass card</button></section></main>;
+  return <main className="shell play-shell"><header className="play-header"><div><span className="room-pill">ROOM {room.code}</span><strong>Guess - {progress}</strong></div>{seconds !== null && <Timer seconds={seconds} total={turnLimit}/>}</header><section className="card guess-card"><p className="eyebrow">{room.task.previousAuthorName ? `DRAWN BY ${room.task.previousAuthorName.toUpperCase()}` : "WHAT IS THIS?"}</p><DrawingCanvas strokes={room.task.previousDrawing ?? []} readOnly/><textarea value={guess} maxLength={200} placeholder="Type your guess..." onChange={(e) => setGuess(e.target.value)}/><button className="primary full" onClick={() => { if (draftTimerRef.current) window.clearTimeout(draftTimerRef.current); localStorage.removeItem(draftKey); submit({ text: guess }); }}>Pass card</button></section></main>;
 }
 
 function Review({ room, hasControl, select, next, newRound }: { room: Room; hasControl: boolean; select: (id: string) => void; next: () => void; newRound: () => void }) {
@@ -342,7 +378,6 @@ function formatNames(names: string[]) { return names.length <= 1 ? (names[0] ?? 
 
 function downloadBookletImage(booklet: Booklet, roundNumber: number) {
   const pageSize = 360;
-  const gap = 28;
   const margin = 44;
   const header = 92;
   const rowHeight = pageSize + 92;
@@ -409,15 +444,21 @@ function drawStrokes(ctx: CanvasRenderingContext2D, strokes: Stroke[], left: num
   ctx.strokeRect(left, top, size, size);
   ctx.rect(left, top, size, size);
   ctx.clip();
+  const scale = size / 400;
   for (const stroke of strokes) {
-    if (stroke.points.length < 2) continue;
+    if (stroke.points.length < 1) continue;
     ctx.beginPath();
     ctx.strokeStyle = stroke.color;
-    ctx.lineWidth = stroke.width;
+    ctx.lineWidth = Math.max(1, stroke.width * scale);
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
     ctx.moveTo(left + stroke.points[0].x * size, top + stroke.points[0].y * size);
-    for (const point of stroke.points.slice(1)) ctx.lineTo(left + point.x * size, top + point.y * size);
+    for (const point of stroke.points.slice(1)) {
+      ctx.lineTo(left + point.x * size, top + point.y * size);
+    }
+    if (stroke.points.length === 1) {
+      ctx.lineTo(left + stroke.points[0].x * size + 0.01, top + stroke.points[0].y * size + 0.01);
+    }
     ctx.stroke();
   }
   ctx.restore();

@@ -3,8 +3,16 @@ export type PromptPack = "classic" | "animals" | "objects" | "hard" | "silly";
 export type RoomPhase = "lobby" | "prompt-entry" | "word-reveal" | "countdown" | "playing" | "review";
 export type PageType = "prompt" | "drawing" | "guess";
 
-export interface Point { x: number; y: number }
-export interface Stroke { color: string; width: number; points: Point[] }
+export interface Point {
+  x: number;
+  y: number;
+}
+
+export interface Stroke {
+  color: string;
+  width: number;
+  points: Point[];
+}
 
 export interface GameSettings {
   timerEnabled: boolean;
@@ -26,7 +34,11 @@ export interface Player {
   isCoHost: boolean;
   joinedAt: number;
   disconnectedAt?: number;
+  /** Server-side secret used to authorize active-round reconnects. Never broadcast. */
+  reconnectToken?: string;
 }
+
+export type PublicPlayer = Omit<Player, "reconnectToken">;
 
 export interface BookletPage {
   index: number;
@@ -94,7 +106,7 @@ export interface PlayerTask {
 
 export interface PublicRoom {
   code: string;
-  players: Player[];
+  players: PublicPlayer[];
   settings: GameSettings;
   phase: RoomPhase;
   countdownEndsAt?: number;

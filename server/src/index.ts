@@ -10,14 +10,15 @@ import {
   advanceReview,
   allTurnSubmissionsComplete,
   beginGame,
+  createRoom,
   customPromptsComplete,
   disconnectPlayer,
   finishTurn,
   getRoom,
   joinRoom,
   listRooms,
-  createRoom,
   nudgeTurnTimer,
+  onRoomExpired,
   reorderPlayers,
   resetToLobby,
   restoreRoom,
@@ -25,15 +26,15 @@ import {
   selectReviewBooklet,
   startCountdown,
   startTurn,
-  submitDraftOrBlank,
   submitCustomPrompt,
-  submitWordReveal,
+  submitDraftOrBlank,
   submitTurn,
+  submitWordReveal,
   toPublicRoom,
   updateSettings,
   wordRevealComplete
 } from "./rooms.js";
-import { initPersistence, persistRoom } from "./persistence.js";
+import { deletePersistedRoom, initPersistence, persistRoom } from "./persistence.js";
 import type { Room, Stroke } from "./types.js";
 
 const PORT = Number(process.env.PORT ?? 3001);
@@ -42,6 +43,7 @@ const __dirname = path.dirname(__filename);
 const clientDist = path.resolve(__dirname, "../../client/dist");
 const allowedOrigins = process.env.ALLOWED_ORIGINS?.split(",").map((origin) => origin.trim()).filter(Boolean);
 const corsOrigin = allowedOrigins?.length ? allowedOrigins : true;
+
 const app = express();
 app.use(cors({ origin: corsOrigin }));
 app.use(express.json({ limit: "2mb" }));
@@ -57,8 +59,42 @@ const io = new Server(server, {
 
 const identityBySocket = new Map<string, { roomCode: string; playerName: string }>();
 const replacedSockets = new Set<string>();
+
 const nameSchema = z.string().trim().min(1).max(24);
 const codeSchema = z.string().trim().length(5);
+const tokenSchema = z.string().min(8).max(128).optional();
+
+const pointSchema = z.object({
+  x: z.number().finite().min(0).max(1),
+  y: z.number().finite().min(0).max(1)
+});
+
+const strokeSchema = z.object({
+  color: z.string().regex(/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/),
+  width: z.number().finite().min(0.1).max(50),
+  points: z.array(pointSchema).min(1).max(2000)
+});
+
+const strokesSchema = z.array(strokeSchema).max(500);
+
+const settingsPatchSchema = z
+  .object({
+    timerEnabled: z.boolean(),
+    timerSeconds: z.number().finite().min(30).max(180),
+    drawTimerSeconds: z.number().finite().min(30).max(180),
+    guessTimerSeconds: z.number().finite().min(30).max(180),
+    multicolor: z.boolean(),
+    promptMode: z.enum(["random", "custom"]),
+    promptPack: z.enum(["classic", "animals", "objects", "hard", "silly"]),
+    hostPlaying: z.boolean(),
+    randomPassing: z.boolean()
+  })
+  .partial();
+
+const turnPayloadSchema = z.object({
+  text: z.string().max(200).optional(),
+  strokes: strokesSchema.optional()
+});
 
 function broadcastRoom(room: Room): void {
   persistRoom(room);
@@ -105,30 +141,57 @@ function effectiveController(room: Room, socketId: string): boolean {
   return actor.isHost || (!hostConnected && actor.isCoHost);
 }
 
+function errorMessage(error: unknown, fallback: string): string {
+  if (error instanceof z.ZodError) return error.issues[0]?.message ?? fallback;
+  return error instanceof Error ? error.message : fallback;
+}
+
+onRoomExpired((code) => {
+  deletePersistedRoom(code);
+});
+
 io.on("connection", (socket) => {
   socket.on("room:create", (payload, ack) => {
     try {
-      const room = createRoom(socket.id, nameSchema.parse(payload?.name));
+      const name = nameSchema.parse(payload?.name);
+      const room = createRoom(socket.id, name);
+      const creator = room.players[0];
       socket.join(room.code);
-      identityBySocket.set(socket.id, { roomCode: room.code, playerName: room.players[0].name });
+      identityBySocket.set(socket.id, { roomCode: room.code, playerName: creator.name });
       persistRoom(room);
-      ack({ ok: true, room: toPublicRoom(room, room.players[0].name), playerName: room.players[0].name });
-    } catch (error) { ack({ ok: false, error: error instanceof Error ? error.message : "Unable to create room." }); }
+      ack({
+        ok: true,
+        room: toPublicRoom(room, creator.name),
+        playerName: creator.name,
+        reconnectToken: creator.reconnectToken
+      });
+    } catch (error) {
+      ack({ ok: false, error: errorMessage(error, "Unable to create room.") });
+    }
   });
 
   socket.on("room:join", (payload, ack) => {
     try {
       const code = codeSchema.parse(payload?.code).toUpperCase();
-      const result = joinRoom(code, socket.id, nameSchema.parse(payload?.name));
+      const name = nameSchema.parse(payload?.name);
+      const reconnectToken = tokenSchema.parse(payload?.reconnectToken);
+      const result = joinRoom(code, socket.id, name, reconnectToken);
       if (result.replacedSocketId) {
         replacedSockets.add(result.replacedSocketId);
         io.sockets.sockets.get(result.replacedSocketId)?.disconnect(true);
       }
       socket.join(code);
       identityBySocket.set(socket.id, { roomCode: code, playerName: result.player.name });
-      ack({ ok: true, room: toPublicRoom(result.room, result.player.name), playerName: result.player.name });
+      ack({
+        ok: true,
+        room: toPublicRoom(result.room, result.player.name),
+        playerName: result.player.name,
+        reconnectToken: result.player.reconnectToken
+      });
       broadcastRoom(result.room);
-    } catch (error) { ack({ ok: false, error: error instanceof Error ? error.message : "Unable to join room." }); }
+    } catch (error) {
+      ack({ ok: false, error: errorMessage(error, "Unable to join room.") });
+    }
   });
 
   socket.on("room:sync", (_payload, ack) => {
@@ -137,7 +200,9 @@ io.on("connection", (socket) => {
       const room = identity ? getRoom(identity.roomCode) : undefined;
       if (!room || !identity) throw new Error("Room session not found.");
       ack({ ok: true, room: toPublicRoom(room, identity.playerName), playerName: identity.playerName });
-    } catch (error) { ack({ ok: false, error: error instanceof Error ? error.message : "Unable to sync room." }); }
+    } catch (error) {
+      ack({ ok: false, error: errorMessage(error, "Unable to sync room.") });
+    }
   });
 
   socket.on("room:heartbeat", (_payload, ack) => {
@@ -146,7 +211,9 @@ io.on("connection", (socket) => {
       const room = identity ? getRoom(identity.roomCode) : undefined;
       if (!room || !identity) throw new Error("Room session not found.");
       ack({ ok: true, phase: room.phase, playerName: identity.playerName });
-    } catch (error) { ack({ ok: false, error: error instanceof Error ? error.message : "Heartbeat failed." }); }
+    } catch (error) {
+      ack({ ok: false, error: errorMessage(error, "Heartbeat failed.") });
+    }
   });
 
   socket.on("room:reorder", (payload, ack) => {
@@ -154,10 +221,13 @@ io.on("connection", (socket) => {
       const identity = identityBySocket.get(socket.id);
       const room = identity ? getRoom(identity.roomCode) : undefined;
       if (!room || !effectiveController(room, socket.id)) throw new Error("Only the host can reorder players.");
-      reorderPlayers(room, Array.isArray(payload?.orderedNames) ? payload.orderedNames.map(String) : []);
+      const orderedNames = z.array(nameSchema).max(16).parse(payload?.orderedNames);
+      reorderPlayers(room, orderedNames);
       broadcastRoom(room);
       ack({ ok: true });
-    } catch (error) { ack({ ok: false, error: error instanceof Error ? error.message : "Unable to reorder players." }); }
+    } catch (error) {
+      ack({ ok: false, error: errorMessage(error, "Unable to reorder players.") });
+    }
   });
 
   socket.on("room:update-settings", (payload, ack) => {
@@ -165,10 +235,13 @@ io.on("connection", (socket) => {
       const identity = identityBySocket.get(socket.id);
       const room = identity ? getRoom(identity.roomCode) : undefined;
       if (!room || !effectiveController(room, socket.id)) throw new Error("Only the host can change settings.");
-      updateSettings(room.code, payload?.settings ?? {});
+      const patch = settingsPatchSchema.parse(payload?.settings ?? {});
+      updateSettings(room.code, patch);
       broadcastRoom(room);
       ack({ ok: true });
-    } catch (error) { ack({ ok: false, error: error instanceof Error ? error.message : "Unable to update settings." }); }
+    } catch (error) {
+      ack({ ok: false, error: errorMessage(error, "Unable to update settings.") });
+    }
   });
 
   socket.on("game:start", (_payload, ack) => {
@@ -180,7 +253,9 @@ io.on("connection", (socket) => {
       if (room.phase === "countdown") scheduleCountdown(room);
       broadcastRoom(room);
       ack({ ok: true });
-    } catch (error) { ack({ ok: false, error: error instanceof Error ? error.message : "Unable to start game." }); }
+    } catch (error) {
+      ack({ ok: false, error: errorMessage(error, "Unable to start game.") });
+    }
   });
 
   socket.on("prompt:submit", (payload, ack) => {
@@ -188,14 +263,17 @@ io.on("connection", (socket) => {
       const identity = identityBySocket.get(socket.id);
       const room = identity ? getRoom(identity.roomCode) : undefined;
       if (!room || !identity) throw new Error("Room not found.");
-      submitCustomPrompt(room, identity.playerName, String(payload?.text ?? ""));
+      const text = z.string().max(100).parse(payload?.text ?? "");
+      submitCustomPrompt(room, identity.playerName, text);
       if (customPromptsComplete(room)) {
         startCountdown(room);
         scheduleCountdown(room);
       }
       broadcastRoom(room);
       ack({ ok: true });
-    } catch (error) { ack({ ok: false, error: error instanceof Error ? error.message : "Unable to submit prompt." }); }
+    } catch (error) {
+      ack({ ok: false, error: errorMessage(error, "Unable to submit prompt.") });
+    }
   });
 
   socket.on("word:revealed", (_payload, ack) => {
@@ -210,7 +288,9 @@ io.on("connection", (socket) => {
       }
       broadcastRoom(room);
       ack({ ok: true });
-    } catch (error) { ack({ ok: false, error: error instanceof Error ? error.message : "Unable to continue." }); }
+    } catch (error) {
+      ack({ ok: false, error: errorMessage(error, "Unable to continue.") });
+    }
   });
 
   socket.on("turn:submit", (payload, ack) => {
@@ -218,23 +298,28 @@ io.on("connection", (socket) => {
       const identity = identityBySocket.get(socket.id);
       const room = identity ? getRoom(identity.roomCode) : undefined;
       if (!room || !identity) throw new Error("Room not found.");
+      const parsed = turnPayloadSchema.parse(payload ?? {});
       submitTurn(room, identity.playerName, {
-        text: typeof payload?.text === "string" ? payload.text : undefined,
-        strokes: Array.isArray(payload?.strokes) ? payload.strokes as Stroke[] : undefined
+        text: parsed.text,
+        strokes: parsed.strokes as Stroke[] | undefined
       });
       advanceIfReady(room);
       broadcastRoom(room);
       ack({ ok: true });
-    } catch (error) { ack({ ok: false, error: error instanceof Error ? error.message : "Unable to submit turn." }); }
+    } catch (error) {
+      ack({ ok: false, error: errorMessage(error, "Unable to submit turn.") });
+    }
   });
 
   socket.on("turn:draft", (payload) => {
     const identity = identityBySocket.get(socket.id);
     const room = identity ? getRoom(identity.roomCode) : undefined;
     if (!room || !identity) return;
+    const parsed = turnPayloadSchema.safeParse(payload ?? {});
+    if (!parsed.success) return;
     saveTurnDraft(room, identity.playerName, {
-      text: typeof payload?.text === "string" ? payload.text : undefined,
-      strokes: Array.isArray(payload?.strokes) ? payload.strokes as Stroke[] : undefined
+      text: parsed.data.text,
+      strokes: parsed.data.strokes as Stroke[] | undefined
     });
     persistRoom(room);
   });
@@ -251,7 +336,9 @@ io.on("connection", (socket) => {
       if (room.phase === "playing") scheduleTurnTimer(room);
       broadcastRoom(room);
       ack({ ok: true });
-    } catch (error) { ack({ ok: false, error: error instanceof Error ? error.message : "Unable to advance turn." }); }
+    } catch (error) {
+      ack({ ok: false, error: errorMessage(error, "Unable to advance turn.") });
+    }
   });
 
   socket.on("timer:nudge", (_payload, ack) => {
@@ -267,7 +354,9 @@ io.on("connection", (socket) => {
       }
       broadcastRoom(room);
       ack({ ok: true });
-    } catch (error) { ack({ ok: false, error: error instanceof Error ? error.message : "Unable to nudge timer." }); }
+    } catch (error) {
+      ack({ ok: false, error: errorMessage(error, "Unable to nudge timer.") });
+    }
   });
 
   socket.on("review:select", (payload, ack) => {
@@ -275,10 +364,13 @@ io.on("connection", (socket) => {
       const identity = identityBySocket.get(socket.id);
       const room = identity ? getRoom(identity.roomCode) : undefined;
       if (!room || !effectiveController(room, socket.id)) throw new Error("Only the host controls review.");
-      selectReviewBooklet(room, String(payload?.bookletId ?? ""));
+      const bookletId = z.string().min(1).max(64).parse(payload?.bookletId);
+      selectReviewBooklet(room, bookletId);
       broadcastRoom(room);
       ack({ ok: true });
-    } catch (error) { ack({ ok: false, error: error instanceof Error ? error.message : "Unable to select booklet." }); }
+    } catch (error) {
+      ack({ ok: false, error: errorMessage(error, "Unable to select booklet.") });
+    }
   });
 
   socket.on("review:next", (_payload, ack) => {
@@ -289,7 +381,9 @@ io.on("connection", (socket) => {
       advanceReview(room);
       broadcastRoom(room);
       ack({ ok: true });
-    } catch (error) { ack({ ok: false, error: error instanceof Error ? error.message : "Unable to advance review." }); }
+    } catch (error) {
+      ack({ ok: false, error: errorMessage(error, "Unable to advance review.") });
+    }
   });
 
   socket.on("round:new", (_payload, ack) => {
@@ -300,7 +394,9 @@ io.on("connection", (socket) => {
       resetToLobby(room);
       broadcastRoom(room);
       ack({ ok: true });
-    } catch (error) { ack({ ok: false, error: error instanceof Error ? error.message : "Unable to create new round." }); }
+    } catch (error) {
+      ack({ ok: false, error: errorMessage(error, "Unable to create new round.") });
+    }
   });
 
   socket.on("disconnect", () => {
@@ -312,14 +408,7 @@ io.on("connection", (socket) => {
     identityBySocket.delete(socket.id);
     const room = disconnectPlayer(socket.id);
     if (!room || !identity) return;
-    persistRoom(room);
-    if (room.phase === "playing") broadcastRoom(room);
-    if (room.phase === "prompt-entry" && room.round) {
-      broadcastRoom(room);
-    }
-    if (room.phase === "word-reveal" && room.round) {
-      broadcastRoom(room);
-    }
+    broadcastRoom(room);
   });
 });
 

@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { PROMPT_PACKS } from "./prompts.js";
-import type { Booklet, BookletPage, GameSettings, Player, PublicRoom, Room, Stroke, Submission } from "./types.js";
+import type { Booklet, BookletPage, GameSettings, Player, PublicPlayer, PublicRoom, Room, Stroke } from "./types.js";
 
 const rooms = new Map<string, Room>();
 const ROOM_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -27,8 +27,33 @@ function createCode(): string {
   throw new Error("Could not generate a unique room code.");
 }
 
-function createPlayer(socketId: string, name: string, isHost: boolean, isCoHost: boolean): Player {
-  return { id: socketId, name, connected: true, isHost, isCoHost, joinedAt: Date.now() };
+function createReconnectToken(): string {
+  return crypto.randomBytes(16).toString("hex");
+}
+
+function createPlayer(socketId: string, name: string, isHost: boolean): Player {
+  return {
+    id: socketId,
+    name,
+    connected: true,
+    isHost,
+    isCoHost: false,
+    joinedAt: Date.now(),
+    reconnectToken: createReconnectToken()
+  };
+}
+
+function refreshCoHost(room: Room): void {
+  const existingActive = room.players.find((p) => !p.isHost && p.isCoHost && p.connected);
+  if (existingActive) return;
+
+  for (const p of room.players) p.isCoHost = false;
+
+  const candidate = room.players
+    .filter((p) => !p.isHost && p.connected)
+    .sort((a, b) => a.joinedAt - b.joinedAt)[0];
+
+  if (candidate) candidate.isCoHost = true;
 }
 
 function cleanName(value: string): string {
@@ -107,7 +132,7 @@ export function createRoom(socketId: string, requestedName: string): Room {
   const code = createCode();
   const room: Room = {
     code,
-    players: [createPlayer(socketId, cleanName(requestedName), true, false)],
+    players: [createPlayer(socketId, cleanName(requestedName), true)],
     settings: { ...defaultSettings },
     phase: "lobby",
     roundNumber: 0,
@@ -117,9 +142,13 @@ export function createRoom(socketId: string, requestedName: string): Room {
   return room;
 }
 
-export function getRoom(code: string): Room | undefined { return rooms.get(code.toUpperCase()); }
+export function getRoom(code: string): Room | undefined {
+  return rooms.get(code.toUpperCase());
+}
 
-export function listRooms(): Room[] { return [...rooms.values()]; }
+export function listRooms(): Room[] {
+  return [...rooms.values()];
+}
 
 export function restoreRoom(room: Room): void {
   room.timerHandle = undefined;
@@ -127,41 +156,66 @@ export function restoreRoom(room: Room): void {
   for (const player of room.players) {
     player.connected = false;
     player.disconnectedAt = Date.now();
+    if (!player.reconnectToken) player.reconnectToken = createReconnectToken();
   }
   rooms.set(room.code, room);
 }
 
-export function joinRoom(code: string, socketId: string, requestedName: string): { room: Room; player: Player; replacedSocketId?: string } {
+export function joinRoom(
+  code: string,
+  socketId: string,
+  requestedName: string,
+  reconnectToken?: string
+): { room: Room; player: Player; replacedSocketId?: string } {
   const room = getRoom(code);
   if (!room) throw new Error("Room not found.");
   const normalized = cleanName(requestedName);
-  const reconnecting = room.players.find((p) => p.name.toLowerCase() === normalized.toLowerCase() && !p.connected);
+  const matchingToken = (player: Player) =>
+    Boolean(reconnectToken && player.reconnectToken && reconnectToken === player.reconnectToken);
+
+  const reconnecting = room.players.find(
+    (p) => p.name.toLowerCase() === normalized.toLowerCase() && !p.connected
+  );
   if (reconnecting) {
+    if (reconnectToken && reconnecting.reconnectToken && !matchingToken(reconnecting)) {
+      throw new Error("That name belongs to another player session.");
+    }
     const replacedSocketId = reconnecting.id;
     reconnecting.id = socketId;
     reconnecting.connected = true;
     reconnecting.disconnectedAt = undefined;
+    if (!reconnecting.reconnectToken) reconnecting.reconnectToken = createReconnectToken();
     room.emptySince = undefined;
+    refreshCoHost(room);
     return { room, player: reconnecting, replacedSocketId };
   }
 
   if (room.phase !== "lobby") {
-    const activeSeat = room.round?.participantNames.find((name) => name.toLowerCase() === normalized.toLowerCase());
+    const activeSeat = room.round?.participantNames.find(
+      (name) => name.toLowerCase() === normalized.toLowerCase()
+    );
     if (!activeSeat) throw new Error("A round is active. Only disconnected players may rejoin.");
     const player = room.players.find((p) => p.name === activeSeat);
     if (!player) throw new Error("Your seat was not found.");
+    if (player.connected && !matchingToken(player)) {
+      throw new Error("That player is already connected in this round.");
+    }
     const replacedSocketId = player.connected ? player.id : undefined;
     player.id = socketId;
     player.connected = true;
     player.disconnectedAt = undefined;
+    if (!player.reconnectToken) player.reconnectToken = createReconnectToken();
     room.emptySince = undefined;
+    refreshCoHost(room);
     return { room, player, replacedSocketId };
   }
+
   if (room.players.filter((p) => p.connected).length >= 16) throw new Error("This room is full.");
 
-  const player = createPlayer(socketId, makeUniqueName(room, normalized), false, room.players.length === 1);
+  const player = createPlayer(socketId, makeUniqueName(room, normalized), false);
   room.players.push(player);
   room.emptySince = undefined;
+  refreshCoHost(room);
   return { room, player };
 }
 
@@ -171,6 +225,7 @@ export function disconnectPlayer(socketId: string): Room | undefined {
     if (!player) continue;
     player.connected = false;
     player.disconnectedAt = Date.now();
+    refreshCoHost(room);
     if (room.players.every((p) => !p.connected)) room.emptySince = Date.now();
     return room;
   }
@@ -179,7 +234,11 @@ export function disconnectPlayer(socketId: string): Room | undefined {
 export function reorderPlayers(room: Room, orderedNames: string[]): void {
   if (room.phase !== "lobby") throw new Error("Players can only be reordered in the lobby.");
   const currentNames = room.players.map((p) => p.name);
-  if (orderedNames.length !== currentNames.length || new Set(orderedNames).size !== currentNames.length || orderedNames.some((name) => !currentNames.includes(name))) {
+  if (
+    orderedNames.length !== currentNames.length ||
+    new Set(orderedNames).size !== currentNames.length ||
+    orderedNames.some((name) => !currentNames.includes(name))
+  ) {
     throw new Error("Invalid player order.");
   }
   room.players = orderedNames.map((name) => room.players.find((p) => p.name === name)!);
@@ -340,9 +399,6 @@ export function finishTurn(room: Room): "next" | "review" {
     room.phase = "review";
     round.reviewBookletId = undefined;
     round.reviewPageIndex = 0;
-    for (const p of room.players) {
-      if (!p.connected && !p.isHost) p.name = `${p.name}`;
-    }
     return "review";
   }
   round.turnIndex += 1;
@@ -374,6 +430,12 @@ export function resetToLobby(room: Room): void {
   room.round = undefined;
   room.countdownEndsAt = undefined;
   room.players = room.players.filter((p) => p.connected || p.isHost);
+  refreshCoHost(room);
+}
+
+function toPublicPlayer(player: Player): PublicPlayer {
+  const { reconnectToken: _token, ...publicPlayer } = player;
+  return publicPlayer;
 }
 
 export function toPublicRoom(room: Room, playerName: string): PublicRoom {
@@ -403,7 +465,7 @@ export function toPublicRoom(room: Room, playerName: string): PublicRoom {
 
   return {
     code: room.code,
-    players: room.players,
+    players: room.players.map(toPublicPlayer),
     settings: room.settings,
     phase: room.phase,
     countdownEndsAt: room.countdownEndsAt,
@@ -424,7 +486,18 @@ export function toPublicRoom(room: Room, playerName: string): PublicRoom {
   };
 }
 
+let expireCallback: ((code: string) => void) | undefined;
+export function onRoomExpired(cb: (code: string) => void): void {
+  expireCallback = cb;
+}
+
 setInterval(() => {
   const now = Date.now();
-  for (const [code, room] of rooms.entries()) if (room.emptySince && now - room.emptySince >= EMPTY_ROOM_TTL_MS) rooms.delete(code);
+  for (const [code, room] of rooms.entries()) {
+    if (room.emptySince && now - room.emptySince >= EMPTY_ROOM_TTL_MS) {
+      if (room.timerHandle) clearTimeout(room.timerHandle);
+      rooms.delete(code);
+      expireCallback?.(code);
+    }
+  }
 }, 60_000).unref();
