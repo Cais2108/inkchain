@@ -84,7 +84,7 @@ npm run dev -w client -- --host 0.0.0.0
 The server currently allows `http://localhost:5173` by default. For LAN testing, set:
 
 ```powershell
-$env:CLIENT_ORIGIN="http://192.168.1.50:5173"
+$env:ALLOWED_ORIGINS="http://192.168.1.50:5173"
 npm run dev -w server
 ```
 
